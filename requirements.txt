@@ -1,0 +1,7 @@
+torch>=2.5
+numpy
+safetensors
+gguf>=0.10
+# необязательно: запуск GGUF из Python и тесты совместимости
+# llama-cpp-python
+# transformers

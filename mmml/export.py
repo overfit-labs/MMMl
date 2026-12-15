@@ -1,0 +1,158 @@
+"""Экспорт MMMl: safetensors → GGUF (llama.cpp) и пересохранение safetensors в другом типе.
+
+    python -m mmml.export --model runs/tiny/final --gguf models/mmml-tiny-f16.gguf --outtype f16
+    python -m mmml.export --model runs/tiny/final --safetensors models/mmml-tiny --dtype float32
+
+В GGUF модель записывается как архитектура `llama`, поэтому её запускает
+стандартный llama.cpp (llama-cli, llama-server, llama-cpp-python, Ollama и т.п.).
+Токенизатор записывается как SentencePiece-словарь (`tokenizer.ggml.model = llama`)
+из одних математических символов, один символ = один токен.
+Пробел хранится как «▁» (соглашение SentencePiece), перевод строки — как «\\n».
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+from safetensors.numpy import load_file
+
+from .checkpoint import load_config
+from .tokenizer import SPECIAL_TOKENS, SPACE, MathTokenizer
+
+OUTTYPES = {
+    "f32": ("F32", "ALL_F32"),
+    "f16": ("F16", "MOSTLY_F16"),
+    "bf16": ("BF16", "MOSTLY_BF16"),
+    "q8_0": ("Q8_0", "MOSTLY_Q8_0"),
+}
+
+
+def permute_qk(w: np.ndarray, n_head: int) -> np.ndarray:
+    """HF-раскладка RoPE (половинки) → раскладка GGML (чередование пар).
+    Та же перестановка, что в convert_hf_to_gguf.py из llama.cpp."""
+    return (w.reshape(n_head, 2, w.shape[0] // n_head // 2, *w.shape[1:])
+            .swapaxes(1, 2)
+            .reshape(w.shape))
+
+
+def gguf_tensor_name(name: str) -> str:
+    table = {
+        "model.embed_tokens.weight": "token_embd.weight",
+        "model.norm.weight": "output_norm.weight",
+        "lm_head.weight": "output.weight",
+    }
+    if name in table:
+        return table[name]
+    parts = name.split(".")          # model.layers.{i}.<module>...
+    assert parts[:2] == ["model", "layers"], name
+    i, rest = parts[2], ".".join(parts[3:])
+    sub = {
+        "input_layernorm.weight": "attn_norm.weight",
+        "self_attn.q_proj.weight": "attn_q.weight",
+        "self_attn.k_proj.weight": "attn_k.weight",
+        "self_attn.v_proj.weight": "attn_v.weight",
+        "self_attn.o_proj.weight": "attn_output.weight",
+        "post_attention_layernorm.weight": "ffn_norm.weight",
+        "mlp.gate_proj.weight": "ffn_gate.weight",
+        "mlp.up_proj.weight": "ffn_up.weight",
+        "mlp.down_proj.weight": "ffn_down.weight",
+    }[rest]
+    return f"blk.{i}.{sub}"
+
+
+def gguf_vocab(tok: MathTokenizer) -> tuple[list[str], list[int]]:
+    import gguf
+    tokens, types = [], []
+    for s in tok.vocab:
+        tokens.append("▁" if s == SPACE else s)
+        types.append(gguf.TokenType.CONTROL if s in SPECIAL_TOKENS else gguf.TokenType.NORMAL)
+    return tokens, types
+
+
+def export_gguf(model_dir: str | Path, out_path: str | Path, outtype: str = "f16") -> Path:
+    import gguf
+
+    model_dir, out_path = Path(model_dir), Path(out_path)
+    cfg, raw = load_config(model_dir)
+    tok = MathTokenizer.load(model_dir / "tokenizer.json")
+    tensors = load_file(str(model_dir / "model.safetensors"))
+    qname, ftype = OUTTYPES[outtype]
+    qtype = getattr(gguf.GGMLQuantizationType, qname)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    w = gguf.GGUFWriter(str(out_path), arch="llama")
+    w.add_name("MMMl")
+    w.add_description("MMMl — Math M. Model (!Large): математическая модель с размышлением ⟨…⟩")
+    w.add_context_length(cfg.max_seq_len)
+    w.add_embedding_length(cfg.dim)
+    w.add_block_count(cfg.n_layers)
+    w.add_feed_forward_length(cfg.ffn_dim)
+    w.add_head_count(cfg.n_heads)
+    w.add_head_count_kv(cfg.n_kv_heads)
+    w.add_rope_dimension_count(cfg.head_dim)
+    w.add_rope_freq_base(cfg.rope_theta)
+    w.add_layer_norm_rms_eps(cfg.norm_eps)
+    w.add_vocab_size(cfg.vocab_size)
+    w.add_file_type(getattr(gguf.LlamaFileType, ftype))
+
+    tokens, types = gguf_vocab(tok)
+    w.add_tokenizer_model("llama")
+    w.add_tokenizer_pre("default")
+    w.add_token_list(tokens)
+    w.add_token_scores([0.0] * len(tokens))
+    w.add_token_types(types)
+    w.add_bos_token_id(tok.bos_id)
+    w.add_eos_token_id(tok.eos_id)
+    w.add_pad_token_id(tok.pad_id)
+    w.add_unk_token_id(tok.pad_id)
+    w.add_add_bos_token(True)
+    w.add_add_eos_token(False)
+    w.add_add_space_prefix(False)
+
+    for name, arr in tensors.items():
+        arr = arr.astype(np.float32)
+        if name.endswith("q_proj.weight"):
+            arr = permute_qk(arr, cfg.n_heads)
+        elif name.endswith("k_proj.weight"):
+            arr = permute_qk(arr, cfg.n_kv_heads)
+        new = gguf_tensor_name(name)
+        if arr.ndim == 1 or qtype == gguf.GGMLQuantizationType.F32:
+            w.add_tensor(new, arr)                           # нормы всегда в F32
+        elif qtype == gguf.GGMLQuantizationType.F16:
+            w.add_tensor(new, arr.astype(np.float16))
+        else:
+            w.add_tensor(new, gguf.quants.quantize(arr, qtype), raw_dtype=qtype)
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return out_path
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Экспорт MMMl в GGUF / safetensors")
+    ap.add_argument("--model", required=True, help="каталог модели (safetensors)")
+    ap.add_argument("--gguf", help="путь к выходному .gguf")
+    ap.add_argument("--outtype", default="f16", choices=list(OUTTYPES))
+    ap.add_argument("--safetensors", help="каталог для пересохранения в safetensors")
+    ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
+    args = ap.parse_args()
+    if not args.gguf and not args.safetensors:
+        ap.error("укажите --gguf и/или --safetensors")
+    if args.safetensors:
+        from .checkpoint import load_model, save_model
+        model, tok = load_model(args.model)
+        _, raw = load_config(args.model)
+        extra = {k: v for k, v in raw["mmml"].items() if k not in ("name", "model")}
+        out = save_model(model, tok, args.safetensors, dtype=args.dtype, extra=extra)
+        print(f"safetensors: {out}")
+    if args.gguf:
+        out = export_gguf(args.model, args.gguf, args.outtype)
+        print(f"gguf: {out} ({out.stat().st_size / 2**20:.1f} МиБ)")
+
+
+if __name__ == "__main__":
+    main()

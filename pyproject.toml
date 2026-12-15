@@ -1,0 +1,19 @@
+[project]
+name = "mmml"
+version = "0.1.0"
+description = "MMMl — Math M. Model (!Large): математическая языковая модель с размышлением"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.5", "numpy", "safetensors", "gguf>=0.10"]
+
+[project.optional-dependencies]
+gguf-run = ["llama-cpp-python"]
+dev = ["pytest", "transformers", "llama-cpp-python"]
+
+[project.scripts]
+mmml = "mmml.calc:main"
+
+[tool.setuptools]
+packages = ["mmml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
