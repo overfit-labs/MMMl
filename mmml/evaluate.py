@@ -1,6 +1,7 @@
 """Оценка точности MMMl на случайных задачах.
 
     python -m mmml.evaluate --model runs/tiny/final --n 200
+    python -m mmml.evaluate --gguf models/mmml-tiny-f16.gguf --n 200
 """
 
 from __future__ import annotations
@@ -87,17 +88,26 @@ def format_report(report: dict) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="Оценка точности MMMl")
-    ap.add_argument("--model", required=True, help="каталог модели (safetensors)")
+    ap.add_argument("--model", help="каталог модели (safetensors)")
+    ap.add_argument("--gguf", help="оценить GGUF-файл через llama.cpp")
     ap.add_argument("--n", type=int, default=200, help="задач каждого типа")
     ap.add_argument("--seed", type=int, default=777)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--show-errors", type=int, default=5)
     args = ap.parse_args()
 
-    from .checkpoint import load_model
-    model, tok = load_model(args.model)
+    if not args.model and not args.gguf:
+        ap.error("укажите --model или --gguf")
     examples = eval_set(args.n, args.seed)
-    report, outputs = evaluate(model, tok, examples, args.batch_size, return_outputs=True)
+    if args.gguf:
+        from .calc import GGUFBackend
+        backend = GGUFBackend(args.gguf)
+        outputs = [backend(e.prompt) for e in examples]
+        report = score(examples, outputs)
+    else:
+        from .checkpoint import load_model
+        model, tok = load_model(args.model)
+        report, outputs = evaluate(model, tok, examples, args.batch_size, return_outputs=True)
     print(format_report(report))
     errors = [(e, o) for e, o in zip(examples, outputs) if o != e.target]
     for e, o in errors[:args.show_errors]:

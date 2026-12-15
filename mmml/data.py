@@ -267,6 +267,16 @@ class ProblemGenerator:
             steps, ans = add_trace(a, b)
         elif task == "sub":
             a, b = self._num(3), self._num(3)
+            u = r.random()
+            if u < 0.08:                                  # a-a
+                b = a
+            elif u < 0.30 and a >= 10:                    # близкие числа: 481-487, 412-487
+                s = str(a)
+                keep = r.randint(1, len(s) - 1)
+                tail = len(s) - keep
+                b = int(s[:keep] + str(r.randint(0, 10 ** tail - 1)).rjust(tail, "0"))
+                if r.random() < 0.5:
+                    a, b = b, a
             cond = f"{a}-{b}"
             steps, ans = sub_trace(a, b)
         elif task == "mul":

@@ -81,7 +81,12 @@ def main():
     ap.add_argument("--steps", action="store_true", help="размышление по шагу в строке")
     ap.add_argument("--check", action="store_true", help="сверить ответ с эталонным решателем")
     ap.add_argument("--temperature", type=float, default=0.0)
-    args = ap.parse_args()
+    # «-(x-3)» и «-2(a-4)» argparse принял бы за флаги — забираем их как выражение
+    args, unknown = ap.parse_known_args()
+    bad = [u for u in unknown if u.startswith("--")]
+    if bad:
+        ap.error(f"неизвестные аргументы: {' '.join(bad)}")
+    args.expr = args.expr + unknown
 
     backend = GGUFBackend(args.gguf) if args.gguf else TorchBackend(args.model)
 

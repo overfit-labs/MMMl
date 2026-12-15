@@ -225,7 +225,8 @@ def main():
 
         last = step == args.steps - 1
         if master and args.eval_every and ((step + 1) % args.eval_every == 0 or last):
-            report = evaluate(raw_model, tok, examples)
+            with amp:
+                report = evaluate(raw_model, tok, examples)
             print(format_report(report), flush=True)
             log({"step": step + 1, "eval": report})
         if (step + 1) % args.save_every == 0 and not last:
