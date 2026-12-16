@@ -1,11 +1,12 @@
 """MMMl как (чуть-чуть дорогой) калькулятор.
 
     python -m mmml.calc "47+38"
-    python -m mmml.calc "(5a-2)-(a+4)" --steps
-    python -m mmml.calc --gguf models/mmml-tiny-f16.gguf "347*26"
+    python -m mmml.calc "x^2-5x+6=0" --steps --check
+    python -m mmml.calc "(x^3*sin(x))'" --no-think          # сразу ответ, без размышления
+    python -m mmml.calc --gguf models/mmml-tiny-q8_0.gguf "347*26"
     python -m mmml.calc            # интерактивный режим
 
-По умолчанию печатает размышление ⟨…⟩ и ответ «условие=ответ».
+По умолчанию печатает размышление ⟨…⟩ и ответ «условие=ответ» (уравнения — «условие∴решение»).
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ import argparse
 import sys
 
 from .data import reference
-from .tokenizer import EOS, MathTokenizer
+from .tokenizer import EOS, THINK_CLOSE, THINK_OPEN, MathTokenizer
+from .verify import verify_line
 
 
 class TorchBackend:
@@ -23,10 +25,13 @@ class TorchBackend:
         self.device, dtype = pick_device(device)
         self.model, self.tok = load_model(model_dir, device=self.device, dtype=dtype)
 
-    def __call__(self, expr: str, temperature: float = 0.0, max_new_tokens: int = 300) -> str:
+    def __call__(self, expr: str, temperature: float = 0.0, max_new_tokens: int = 700, think: bool = True) -> str:
         import torch
-        ids = torch.tensor([self.tok.encode(expr, bos=True)], device=self.device)
-        out = self.model.generate(ids, max_new_tokens, self.tok.eos_id, temperature=temperature)[0].tolist()
+        ids = self.tok.encode(expr, bos=True)
+        if not think:
+            ids += [self.tok.think_open_id, self.tok.think_close_id, self.tok.stoi["\n"]]
+        x = torch.tensor([ids], device=self.device)
+        out = self.model.generate(x, max_new_tokens, self.tok.eos_id, temperature=temperature)[0].tolist()
         if self.tok.eos_id in out:
             out = out[:out.index(self.tok.eos_id) + 1]
         return self.tok.decode(out)
@@ -35,41 +40,43 @@ class TorchBackend:
 class GGUFBackend:
     def __init__(self, path: str):
         from llama_cpp import Llama
-        self.llm = Llama(model_path=path, n_ctx=512, verbose=False)
+        self.llm = Llama(model_path=path, n_ctx=1024, verbose=False)
         self.tok = MathTokenizer()
 
-    def __call__(self, expr: str, temperature: float = 0.0, max_new_tokens: int = 300) -> str:
+    def __call__(self, expr: str, temperature: float = 0.0, max_new_tokens: int = 700, think: bool = True) -> str:
         self.tok.encode(expr)   # проверка: только символы словаря
-        expr = MathTokenizer.normalize(expr)
-        res = self.llm.create_completion(expr, max_tokens=max_new_tokens, temperature=temperature,
+        prompt = MathTokenizer.normalize(expr) + ("" if think else "<think></think>\n")
+        tokens = self.llm.tokenize(prompt.encode(), add_bos=True, special=True)
+        res = self.llm.create_completion(tokens, max_tokens=max_new_tokens, temperature=temperature,
                                          top_k=0 if temperature > 0 else 1, top_p=1.0)
-        text = res["choices"][0]["text"]
+        text = res["choices"][0]["text"].replace("<think>", THINK_OPEN).replace("</think>", THINK_CLOSE)
         return text + (EOS if res["choices"][0]["finish_reason"] == "stop" else "")
 
 
 def render(expr: str, output: str, show_thinking: bool, steps: bool, check: bool) -> str:
     lines = []
     body = output[:-1] if output.endswith(EOS) else output
-    if "⟩\n" in body:
-        thinking, answer = body.split("⟩\n", 1)
-        thinking = thinking.lstrip("⟨")
+    if body.startswith(THINK_OPEN) and THINK_CLOSE + "\n" in body:
+        thinking, answer = body[1:].split(THINK_CLOSE + "\n", 1)
+    elif body.startswith(THINK_OPEN):
+        thinking, answer = body[1:], "(модель не закончила ответ)"
     else:
-        thinking, answer = body, "(модель не закончила ответ)"
-    if show_thinking:
+        thinking, answer = None, body          # режим без размышления
+    if show_thinking and thinking is not None:
         if steps:
-            lines.append("⟨")
-            lines += [f"  {s}" for s in thinking.split(";")]
-            lines.append("⟩")
+            lines += ["⟨"] + [f"  {s}" for s in thinking.split(";")] + ["⟩"]
         else:
             lines.append(f"⟨{thinking}⟩")
     lines.append(answer)
     if check:
         ref = reference(MathTokenizer.normalize(expr))
-        if ref is None:
-            lines.append("(проверка: такой тип выражения эталоном не поддерживается)")
+        if ref is not None:
+            ok = answer == ref.answer_line
+            lines.append("✓ верно" if ok else f"✗ неверно, правильно: {ref.answer_line}")
         else:
-            ok = answer == f"{ref.condition}={ref.answer}"
-            lines.append("✓ верно" if ok else f"✗ неверно, правильно: {ref.condition}={ref.answer}")
+            ok = verify_line(answer)
+            lines.append({True: "✓ верно (проверено SymPy)", False: "✗ неверно (проверено SymPy)",
+                          None: "(проверить не удалось)"}[ok])
     return "\n".join(lines)
 
 
@@ -83,6 +90,7 @@ def main():
     ap.add_argument("--check", action="store_true", help="сверить ответ с эталонным решателем")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--device", default="auto", help="auto | cpu | cuda (для PyTorch)")
+    ap.add_argument("--no-think", action="store_true", help="без размышления: сразу ответ")
     # «-(x-3)» и «-2(a-4)» argparse принял бы за флаги — забираем их как выражение
     args, unknown = ap.parse_known_args()
     bad = [u for u in unknown if u.startswith("--")]
@@ -95,7 +103,7 @@ def main():
     def solve(expr: str):
         expr = expr.strip().rstrip("=?").strip()      # «2+2=» и «2+2?» тоже понимаем
         try:
-            out = backend(expr, args.temperature)
+            out = backend(expr, args.temperature, think=not args.no_think)
         except ValueError as e:
             print(f"ошибка: {e}")
             return

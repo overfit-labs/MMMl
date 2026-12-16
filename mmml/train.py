@@ -30,37 +30,65 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from .checkpoint import load_model, save_model
-from .data import ProblemGenerator
+from .checkpoint import load_model, save_model, upgrade_vocab
 from .evaluate import eval_set, evaluate, format_report
 from .memory import estimate, format_estimate
 from .model import MMMl, make_config, rope_cache
+from .tasks import MIXES, TaskSampler
 from .tokenizer import MathTokenizer
+
+
+def encode_example(ex, tok: MathTokenizer, think: bool = True) -> tuple[list[int], list[int]]:
+    """Вход и цели для обучения. Без размышления «⟨⟩\n» стоит в промпте, модель пишет
+    сразу ответ. Лосс — только по размышлению и ответу, условие не штрафуется."""
+    p = tok.encode(ex.prompt, bos=True)
+    if think:
+        t = tok.encode(ex.target)
+    else:
+        p = p + no_think_ids(tok)
+        t = tok.encode(ex.target_no_think)
+    ids = p + t
+    return ids[:-1], [-100] * (len(p) - 1) + t
+
+
+def no_think_ids(tok: MathTokenizer) -> list[int]:
+    return [tok.think_open_id, tok.think_close_id, tok.stoi["\n"]]
 
 
 class BatchStream:
     """Бесконечный поток батчей. Примеры группируются по длине (bucketing),
-    чтобы почти не тратить вычисления на паддинг."""
+    чтобы почти не тратить вычисления на паддинг. С max_tokens размер батча
+    подбирается так, чтобы batch × длина не превышали бюджет (длинные задачи — меньше примеров)."""
 
-    def __init__(self, gen: ProblemGenerator, tok: MathTokenizer, batch_size: int, pool: int = 32):
-        self.gen, self.tok, self.bs, self.pool = gen, tok, batch_size, pool
+    def __init__(self, sampler: TaskSampler, tok: MathTokenizer, batch_size: int, max_len: int,
+                 no_think_prob: float = 0.0, max_tokens: int | None = None, pool: int = 32):
+        self.sampler, self.tok, self.bs, self.pool = sampler, tok, batch_size, pool
+        self.max_len, self.no_think_prob, self.max_tokens = max_len, no_think_prob, max_tokens
         self.queue: list[list[tuple[list[int], list[int]]]] = []
 
     def _encode(self):
-        ex = self.gen.sample()
-        p = self.tok.encode(ex.prompt, bos=True)
-        t = self.tok.encode(ex.target)
-        ids = p + t
-        # предсказываем только размышление и ответ, условие не штрафуем
-        return ids[:-1], [-100] * (len(p) - 1) + t
+        while True:
+            ex = self.sampler.sample()
+            think = self.sampler.rng.random() >= self.no_think_prob
+            x, y = encode_example(ex, self.tok, think)
+            if len(x) <= self.max_len:
+                return x, y
 
     def _refill(self):
         items = sorted((self._encode() for _ in range(self.bs * self.pool)), key=lambda it: len(it[0]))
-        batches = [items[i:i + self.bs] for i in range(0, len(items), self.bs)]
-        self.gen.rng.shuffle(batches)
+        batches, cur = [], []
+        for it in items:
+            longest = len(it[0])            # отсортировано: текущий — самый длинный в батче
+            if cur and (len(cur) >= self.bs or (self.max_tokens and (len(cur) + 1) * longest > self.max_tokens)):
+                batches.append(cur)
+                cur = []
+            cur.append(it)
+        if cur:
+            batches.append(cur)
+        self.sampler.rng.shuffle(batches)
         self.queue = batches
 
-    def next(self, device) -> tuple[torch.Tensor, torch.Tensor, int]:
+    def next_cpu(self) -> tuple[torch.Tensor, torch.Tensor, int]:
         if not self.queue:
             self._refill()
         batch = self.queue.pop()
@@ -70,8 +98,24 @@ class BatchStream:
         for i, (x, y) in enumerate(batch):
             X[i, :len(x)] = torch.tensor(x)
             Y[i, :len(y)] = torch.tensor(y)
-        n_tokens = sum(len(x) for x, _ in batch)
-        return X.to(device, non_blocking=True), Y.to(device, non_blocking=True), n_tokens
+        return X, Y, sum(len(x) for x, _ in batch)
+
+    def __iter__(self):
+        while True:
+            yield self.next_cpu()
+
+
+class _WorkerStream(torch.utils.data.IterableDataset):
+    """Генерация батчей в отдельных процессах (DataLoader): у каждого воркера своё зерно."""
+
+    def __init__(self, seed: int, mix: str, tok: MathTokenizer, **kw):
+        self.seed, self.mix, self.tok, self.kw = seed, mix, tok, kw
+
+    def __iter__(self):
+        info = torch.utils.data.get_worker_info()
+        wid = info.id if info else 0
+        sampler = TaskSampler(seed=self.seed * 1000 + wid, mix=self.mix)
+        return iter(BatchStream(sampler, self.tok, **self.kw))
 
 
 def lr_at(step: int, args) -> float:
@@ -151,6 +195,12 @@ def main():
                     help="adamw8bit (torchao): состояние оптимизатора 2 байта на параметр вместо 8")
     ap.add_argument("--eval-batch-size", type=int, default=128,
                     help="батч генерации при оценке (KV-кэш большой модели занимает память)")
+    ap.add_argument("--mix", default="full", choices=list(MIXES), help="смесь задач (см. tasks.py)")
+    ap.add_argument("--no-think-prob", type=float, default=0.15,
+                    help="доля примеров без размышления (учит режим --reasoning off / /no_think)")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="бюджет токенов на микробатч: длинные задачи идут меньшими батчами")
+    ap.add_argument("--workers", type=int, default=0, help="процессов для генерации задач")
     args = ap.parse_args()
     if args.min_lr is None:
         args.min_lr = args.lr / 20
@@ -194,6 +244,11 @@ def main():
     tok = MathTokenizer()
     if args.init:
         model, tok = load_model(args.init, device=device, dtype=param_dtype)
+        if tok.vocab != MathTokenizer().vocab:
+            old_n = tok.vocab_size
+            model, tok = upgrade_vocab(model, tok)
+            if master:
+                print(f"словарь обновлён: {old_n} → {tok.vocab_size} токенов")
         model.train()
     else:
         model = build_model(make_config(args.preset, tok.vocab_size), device, param_dtype)
@@ -203,14 +258,16 @@ def main():
         print(f"MMMl: пресет {args.preset}, {raw_model.num_params():,} параметров, устройство {device}, "
               f"устройств {world}, веса {args.param_dtype}, оптимизатор {args.optim}")
         if is_cuda:
-            est = estimate(raw_model.cfg, args.param_dtype, args.optim, args.batch_size, grad_ckpt=args.grad_ckpt)
+            est = (estimate(raw_model.cfg, args.param_dtype, args.optim, 1, args.max_tokens, args.grad_ckpt)
+                   if args.max_tokens else
+                   estimate(raw_model.cfg, args.param_dtype, args.optim, args.batch_size, grad_ckpt=args.grad_ckpt))
             total = torch.cuda.get_device_properties(device).total_memory
             print(f"оценка видеопамяти (батч {args.batch_size}), у карты {total / 2**30:.1f} ГиБ:")
             print(format_estimate(est))
 
     optimizer = make_optimizer(raw_model, args, fused=is_cuda)
     start_step = 0
-    gen = ProblemGenerator(seed=args.seed * 1000 + rank)
+    data_seed = args.seed * 1000 + rank
     state_path = out / "train_state.pt"
     if args.resume and state_path.exists():
         state = torch.load(state_path, map_location=device, weights_only=False)
@@ -218,7 +275,7 @@ def main():
         optimizer.load_state_dict(state["optimizer"])
         start_step = state["step"]
         # данные синтетические: после возобновления просто берём новое зерно
-        gen = ProblemGenerator(seed=(args.seed * 1000 + rank) * 1_000_003 + start_step)
+        data_seed = (args.seed * 1000 + rank) * 1_000_003 + start_step
         if master:
             print(f"продолжаю с шага {start_step}")
 
@@ -227,8 +284,15 @@ def main():
     if ddp:
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local_rank] if is_cuda else None)
 
-    stream = BatchStream(gen, tok, args.batch_size)
-    examples = eval_set(args.eval_n) if master else []
+    stream_kw = dict(batch_size=args.batch_size, max_len=raw_model.cfg.max_seq_len,
+                     no_think_prob=args.no_think_prob, max_tokens=args.max_tokens)
+    if args.workers > 0:
+        loader = torch.utils.data.DataLoader(_WorkerStream(data_seed, args.mix, tok, **stream_kw), batch_size=None,
+                                             num_workers=args.workers, persistent_workers=True, prefetch_factor=4)
+        batches = iter(loader)
+    else:
+        batches = iter(BatchStream(TaskSampler(seed=data_seed, mix=args.mix), tok, **stream_kw))
+    examples = eval_set(args.eval_n, mix=args.mix) if master else []
     log_f = open(out / "log.jsonl", "a", encoding="utf-8") if master else None
 
     def log(rec: dict):
@@ -253,7 +317,8 @@ def main():
         set_lr(optimizer, lr)
         loss_acc = 0.0
         for micro in range(args.grad_accum):
-            X, Y, n_tok = stream.next(device)
+            X, Y, n_tok = next(batches)
+            X, Y = X.to(device, non_blocking=True), Y.to(device, non_blocking=True)
             tokens_seen += n_tok
             sync = (not ddp) or micro == args.grad_accum - 1
             ctx = nullcontext() if sync else model.no_sync()
@@ -283,6 +348,9 @@ def main():
         if master and args.eval_every and ((step + 1) % args.eval_every == 0 or last):
             with amp:
                 report = evaluate(raw_model, tok, examples, batch_size=args.eval_batch_size)
+                if args.no_think_prob > 0:
+                    report_nt = evaluate(raw_model, tok, examples, batch_size=args.eval_batch_size, think=False)
+                    report = {"думает": report, "без размышления": report_nt}
             print(format_report(report), flush=True)
             log({"step": step + 1, "eval": report})
         if (step + 1) % args.save_every == 0 and not last:

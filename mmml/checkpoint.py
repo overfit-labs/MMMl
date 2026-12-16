@@ -85,3 +85,30 @@ def load_model(model_dir: str | Path, device: str | torch.device = "cpu",
     # буферы RoPE не хранятся в файле — пересчитываем (в float32)
     model.rope_cos, model.rope_sin = rope_cache(cfg, device=device)
     return model.eval(), tok
+
+
+def upgrade_vocab(model: MMMl, old_tok: MathTokenizer, new_tok: MathTokenizer | None = None
+                  ) -> tuple[MMMl, MathTokenizer]:
+    """Переводит модель со старого словаря на новый (словарь только дописывается в конец).
+    Строки эмбеддингов и выходного слоя для старых токенов сохраняются, новые
+    инициализируются как при обучении с нуля."""
+    new_tok = new_tok or MathTokenizer()
+    old_n, new_n = old_tok.vocab_size, new_tok.vocab_size
+    if new_n == old_n and old_tok.vocab == new_tok.vocab:
+        return model, old_tok
+    # id 0 (заполнитель) мог сменить подпись, остальные старые токены должны совпасть
+    if old_tok.vocab[1:] != new_tok.vocab[1:old_n] or new_n < old_n:
+        raise ValueError("новый словарь не является расширением старого")
+    emb, head = model.model.embed_tokens.weight, model.lm_head.weight
+    new_emb = torch.empty(new_n, emb.shape[1], dtype=emb.dtype, device=emb.device).normal_(0.0, 0.02)
+    new_head = torch.empty(new_n, head.shape[1], dtype=head.dtype, device=head.device).normal_(0.0, 0.02)
+    with torch.no_grad():
+        new_emb[:old_n] = emb
+        new_head[:old_n] = head
+    model.model.embed_tokens = torch.nn.Embedding(new_n, emb.shape[1], _weight=new_emb,
+                                                  device=emb.device, dtype=emb.dtype)
+    model.lm_head = torch.nn.Linear(head.shape[1], new_n, bias=False, device=head.device, dtype=head.dtype)
+    with torch.no_grad():
+        model.lm_head.weight.copy_(new_head)
+    model.cfg.vocab_size = new_n
+    return model, new_tok

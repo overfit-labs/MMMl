@@ -4,10 +4,16 @@
     python -m mmml.export --model runs/tiny/final --safetensors models/mmml-tiny --dtype float32
 
 В GGUF модель записывается как архитектура `llama`, поэтому её запускает
-стандартный llama.cpp (llama-cli, llama-server, llama-cpp-python, Ollama и т.п.).
-Токенизатор записывается как SentencePiece-словарь (`tokenizer.ggml.model = llama`)
-из одних математических символов, один символ = один токен.
-Пробел хранится как «▁» (соглашение SentencePiece), перевод строки — как «\\n».
+стандартный llama.cpp (llama-cli, llama-server, llama-cpp-python, LM Studio, Ollama …).
+
+Токенизатор — unigram (`tokenizer.ggml.model = t5`, как у T5): llama.cpp разбивает текст
+по словарю алгоритмом Витерби, поэтому имена функций (sin, arctg …) остаются цельными
+токенами без «промежуточных» кусков, а незнакомые символы превращаются в ⁇, а не роняют
+токенизатор. Пробел хранится как «▁», перевод строки — как «\n».
+
+Токены размышления ⟨ и ⟩ в GGUF подписаны как <think> и </think>: эту разметку понимают
+LM Studio, llama.cpp (reasoning_content, --reasoning off), Open WebUI и др. Внутри модели
+это по-прежнему один служебный токен.
 """
 
 from __future__ import annotations
@@ -19,23 +25,42 @@ import numpy as np
 from safetensors import safe_open
 
 from .checkpoint import load_config
-from .tokenizer import SPECIAL_TOKENS, SPACE, MathTokenizer
+from .tokenizer import SPACE, MathTokenizer
 
-# Chat-шаблон для llama-cli / llama-server (/v1/chat/completions).
-# MMMl — калькулятор: каждый вопрос решается с чистого листа, поэтому в промпт идёт только
-# последнее сообщение пользователя, без ролей и служебного текста (в словаре нет букв, а
-# токенизатор llama.cpp падает на неизвестных символах).
-# BOS «⊢» стоит в шаблоне явно: llama.cpp (llama-cli/llama-server) срезает его и добавляет
-# BOS при токенизации, а llama-cpp-python, наоборот, берёт BOS только из шаблона.
-# Знак «=» и «?» в конце («2+2=», «2+2?») убираются, привычные знаки приводятся к словарю.
+THINK_START, THINK_END = "<think>", "</think>"
+
+# Chat-шаблон (llama-cli, llama-server /v1/chat/completions, LM Studio, llama-cpp-python).
+# * MMMl — калькулятор: в промпт идёт только текущий вопрос (последнее сообщение
+#   пользователя), без ролей и служебного текста — в словаре нет букв.
+# * Ответ ассистента на текущий вопрос (продолжение, анализ шаблона в llama.cpp)
+#   рендерится как <think>размышление</think>\nответ — по нему llama.cpp находит разметку
+#   размышления и выделяет её в reasoning_content.
+# * Размышление отключается: enable_thinking=false (llama.cpp: --reasoning off,
+#   chat_template_kwargs) или «/no_think» в тексте вопроса. Тогда в промпт подставляется
+#   пустое <think></think> и модель сразу пишет ответ.
+# * BOS «⊢» стоит в шаблоне явно: llama.cpp его срезает и добавляет при токенизации,
+#   а llama-cpp-python берёт BOS только из шаблона.
+# * «2+2=» и «2+2?»: знак в конце убирается; × − ÷ · приводятся к * - / *.
 CHAT_TEMPLATE = (
-    "{%- for message in messages -%}"
-    "{%- if loop.last and message['role'] == 'user' -%}"
-    "{{- bos_token -}}"
-    "{{- message['content'] | replace('=', '') | replace('?', '') | replace('×', '*') | replace('·', '*')"
-    " | replace('−', '-') | replace('÷', '/') | replace(':', '/') | trim -}}"
+    "{%- set ns = namespace(last=-1, think=true) -%}"
+    "{%- if enable_thinking is defined and enable_thinking is false -%}{%- set ns.think = false -%}{%- endif -%}"
+    "{%- for m in messages -%}{%- if m['role'] == 'user' -%}{%- set ns.last = loop.index0 -%}{%- endif -%}{%- endfor -%}"
+    "{%- for m in messages -%}"
+    "{%- if loop.index0 == ns.last -%}"
+    "{%- set q = m['content'] -%}"
+    "{%- if '/no_think' in q -%}{%- set ns.think = false -%}{%- endif -%}"
+    "{%- set q = q | replace('/no_think', '') | replace('/think', '') | replace('×', '*') | replace('·', '*')"
+    " | replace('−', '-') | replace('÷', '/') | trim -%}"
+    "{%- if q.endswith('?') -%}{%- set q = q[:-1] | trim -%}{%- endif -%}"
+    "{%- if q.endswith('=') -%}{%- set q = q[:-1] | trim -%}{%- endif -%}"
+    "{{- bos_token -}}{{- q -}}"
+    "{%- elif loop.index0 > ns.last and m['role'] == 'assistant' -%}"
+    "{{- '" + THINK_START + "' -}}"
+    "{%- if m['reasoning_content'] is defined and m['reasoning_content'] -%}{{- m['reasoning_content'] | trim -}}{%- endif -%}"
+    "{{- '" + THINK_END + "\\n' -}}{{- m['content'] | trim -}}{{- eos_token -}}"
     "{%- endif -%}"
     "{%- endfor -%}"
+    "{%- if add_generation_prompt and not ns.think -%}{{- '" + THINK_START + THINK_END + "\\n' -}}{%- endif -%}"
 )
 
 # Калькулятор должен быть детерминированным: жадная генерация по умолчанию.
@@ -89,13 +114,23 @@ def gguf_tensor_name(name: str) -> str:
     return f"blk.{i}.{sub}"
 
 
-def gguf_vocab(tok: MathTokenizer) -> tuple[list[str], list[int]]:
+def gguf_vocab(tok: MathTokenizer) -> tuple[list[str], list[float], list[int]]:
     import gguf
-    tokens, types = [], []
-    for s in tok.vocab:
-        tokens.append("▁" if s == SPACE else s)
-        types.append(gguf.TokenType.CONTROL if s in SPECIAL_TOKENS else gguf.TokenType.NORMAL)
-    return tokens, types
+    T = gguf.TokenType
+    tokens, scores, types = [], [], []
+    for i, s in enumerate(tok.vocab):
+        if i == tok.think_open_id:
+            tokens.append(THINK_START); types.append(T.USER_DEFINED)
+        elif i == tok.think_close_id:
+            tokens.append(THINK_END); types.append(T.USER_DEFINED)
+        elif i == tok.unk_id:
+            tokens.append(s); types.append(T.UNKNOWN)
+        elif i in tok.special_ids:
+            tokens.append(s); types.append(T.CONTROL)
+        else:
+            tokens.append("▁" if s == SPACE else s); types.append(T.NORMAL)
+        scores.append(-1.0)        # равные веса: Витерби выбирает разбиение из наименьшего числа токенов
+    return tokens, scores, types
 
 
 def export_gguf(model_dir: str | Path, out_path: str | Path, outtype: str = "f16") -> Path:
@@ -110,7 +145,7 @@ def export_gguf(model_dir: str | Path, out_path: str | Path, outtype: str = "f16
     out_path.parent.mkdir(parents=True, exist_ok=True)
     w = gguf.GGUFWriter(str(out_path), arch="llama")
     w.add_name("MMMl")
-    w.add_description("MMMl — Math M. Model (!Large): математическая модель с размышлением ⟨…⟩")
+    w.add_description("MMMl — Math M. Model (!Large): математическая модель с размышлением <think>…</think>")
     w.add_context_length(cfg.max_seq_len)
     w.add_embedding_length(cfg.dim)
     w.add_block_count(cfg.n_layers)
@@ -123,19 +158,19 @@ def export_gguf(model_dir: str | Path, out_path: str | Path, outtype: str = "f16
     w.add_vocab_size(cfg.vocab_size)
     w.add_file_type(getattr(gguf.LlamaFileType, ftype))
 
-    tokens, types = gguf_vocab(tok)
-    w.add_tokenizer_model("llama")
-    w.add_tokenizer_pre("default")
+    tokens, scores, types = gguf_vocab(tok)
+    w.add_tokenizer_model("t5")
     w.add_token_list(tokens)
-    w.add_token_scores([0.0] * len(tokens))
+    w.add_token_scores(scores)
     w.add_token_types(types)
     w.add_bos_token_id(tok.bos_id)
     w.add_eos_token_id(tok.eos_id)
     w.add_pad_token_id(tok.pad_id)
-    w.add_unk_token_id(tok.pad_id)
+    w.add_unk_token_id(tok.unk_id if tok.unk_id is not None else tok.pad_id)
     w.add_add_bos_token(True)
     w.add_add_eos_token(False)
     w.add_add_space_prefix(False)
+    w.add_remove_extra_whitespaces(False)
     w.add_chat_template(CHAT_TEMPLATE)
     for key, value in SAMPLING_DEFAULTS.items():
         if isinstance(value, int):

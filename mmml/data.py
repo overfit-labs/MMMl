@@ -28,7 +28,7 @@ import random
 import re
 from dataclasses import dataclass
 
-from .tokenizer import BOS, EOS, THINK_CLOSE, THINK_OPEN
+from .tokenizer import BOS, EOS, THEREFORE, THINK_CLOSE, THINK_OPEN
 
 VARS = "abcxyz"
 
@@ -48,15 +48,26 @@ class Example:
     condition: str       # каноническая запись условия (без пробелов)
     steps: tuple[str, ...]
     answer: str
+    kind: str = "expr"   # expr: «условие=ответ»; eq: «условие∴решение» (уравнения, системы)
+    check: str = "expr"  # как сравнивать ответ с эталоном (см. notation.equivalent)
 
     @property
     def thinking(self) -> str:
         return ";".join(self.steps)
 
     @property
+    def answer_line(self) -> str:
+        return f"{self.condition}{THEREFORE if self.kind == 'eq' else '='}{self.answer}"
+
+    @property
     def target(self) -> str:
         """То, что модель должна сгенерировать после условия."""
-        return f"{THINK_OPEN}{self.thinking}{THINK_CLOSE}\n{self.condition}={self.answer}{EOS}"
+        return f"{THINK_OPEN}{self.thinking}{THINK_CLOSE}\n{self.answer_line}{EOS}"
+
+    @property
+    def target_no_think(self) -> str:
+        """Режим без размышления: ⟨⟩\n уже стоят в промпте, модель пишет только ответ."""
+        return f"{self.answer_line}{EOS}"
 
     @property
     def text(self) -> str:

@@ -2,6 +2,7 @@ torch>=2.5
 numpy
 safetensors
 gguf>=0.10
+sympy>=1.12          # генераторы задач и проверка ответов
 # необязательно: запуск GGUF из Python и тесты совместимости
 # llama-cpp-python
 # torchao            # 8-битный AdamW для обучения 1.5B на 16 ГБ
