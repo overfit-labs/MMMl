@@ -45,3 +45,28 @@ def test_chunked_prefill_matches():
     a = m(x[:, :12], start_pos=0, cache=cache)
     b = m(x[:, 12:], start_pos=12, cache=cache)
     assert torch.allclose(torch.cat([a, b], 1), full, atol=1e-5)
+
+
+def test_1_5b_preset_size():
+    with torch.device("meta"):
+        m = MMMl(make_config("1.5b", V))
+    assert 1.45e9 < m.num_params() < 1.55e9
+
+
+def test_memory_param_count_exact():
+    from mmml.memory import param_count
+    from mmml.model import PRESETS
+    for preset in PRESETS:
+        with torch.device("meta"):
+            m = MMMl(make_config(preset, V))
+        assert param_count(m.cfg) == m.num_params(), preset
+
+
+def test_1_5b_fits_16gb():
+    """Рецепт scripts/train_1.5b_16gb.sh укладывается в 16 ГБ с запасом."""
+    from mmml.memory import GiB, estimate
+    cfg = make_config("1.5b", V)
+    assert estimate(cfg, "bfloat16", "adamw8bit", batch_size=32)["total"] < 12.5 * GiB
+    assert estimate(cfg, "bfloat16", "adamw8bit", batch_size=64)["total"] < 14 * GiB
+    # без 8-битного оптимизатора и bf16 — не влезает
+    assert estimate(cfg, "float32", "adamw", batch_size=32)["total"] > 16 * GiB

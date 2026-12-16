@@ -44,9 +44,11 @@ def cases(seed: int = 5) -> dict[str, list[str]]:
 def main():
     ap = argparse.ArgumentParser(description="Граничные случаи MMMl")
     ap.add_argument("--model", default="models/mmml-tiny")
+    ap.add_argument("--device", default="auto", help="auto | cpu | cuda")
     args = ap.parse_args()
-    from .checkpoint import load_model
-    model, tok = load_model(args.model)
+    from .checkpoint import load_model, pick_device
+    device, dtype = pick_device(args.device)
+    model, tok = load_model(args.model, device=device, dtype=dtype)
     for name, exprs in cases().items():
         exs = [reference(e) for e in exprs]
         outs = run_batch(model, tok, [e.prompt for e in exs])

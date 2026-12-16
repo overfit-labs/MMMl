@@ -16,7 +16,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from safetensors.numpy import load_file
+from safetensors import safe_open
 
 from .checkpoint import load_config
 from .tokenizer import SPECIAL_TOKENS, SPACE, MathTokenizer
@@ -77,7 +77,6 @@ def export_gguf(model_dir: str | Path, out_path: str | Path, outtype: str = "f16
     model_dir, out_path = Path(model_dir), Path(out_path)
     cfg, raw = load_config(model_dir)
     tok = MathTokenizer.load(model_dir / "tokenizer.json")
-    tensors = load_file(str(model_dir / "model.safetensors"))
     qname, ftype = OUTTYPES[outtype]
     qtype = getattr(gguf.GGMLQuantizationType, qname)
 
@@ -111,8 +110,10 @@ def export_gguf(model_dir: str | Path, out_path: str | Path, outtype: str = "f16
     w.add_add_eos_token(False)
     w.add_add_space_prefix(False)
 
-    for name, arr in tensors.items():
-        arr = arr.astype(np.float32)
+    # по одному тензору: веса могут быть в bf16 (numpy его не знает) и занимать гигабайты
+    st = safe_open(str(model_dir / "model.safetensors"), framework="pt")
+    for name in st.keys():
+        arr = st.get_tensor(name).float().numpy()
         if name.endswith("q_proj.weight"):
             arr = permute_qk(arr, cfg.n_heads)
         elif name.endswith("k_proj.weight"):

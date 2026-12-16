@@ -94,6 +94,7 @@ def main():
     ap.add_argument("--seed", type=int, default=777)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--show-errors", type=int, default=5)
+    ap.add_argument("--device", default="auto", help="auto | cpu | cuda")
     args = ap.parse_args()
 
     if not args.model and not args.gguf:
@@ -105,8 +106,9 @@ def main():
         outputs = [backend(e.prompt) for e in examples]
         report = score(examples, outputs)
     else:
-        from .checkpoint import load_model
-        model, tok = load_model(args.model)
+        from .checkpoint import load_model, pick_device
+        device, dtype = pick_device(args.device)
+        model, tok = load_model(args.model, device=device, dtype=dtype)
         report, outputs = evaluate(model, tok, examples, args.batch_size, return_outputs=True)
     print(format_report(report))
     errors = [(e, o) for e, o in zip(examples, outputs) if o != e.target]

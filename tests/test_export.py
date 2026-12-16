@@ -59,3 +59,17 @@ def test_transformers_llama_compat(saved):
     x = torch.tensor([tok.encode(TEXT, bos=True)])
     with torch.no_grad():
         assert torch.allclose(hf(x).logits, model(x), atol=1e-4)
+
+
+def test_bf16_checkpoint_exports(saved, tmp_path):
+    """Модели, обученные по рецепту 16 ГБ, сохраняются в bf16 — экспорт должен это принимать."""
+    llama_cpp = pytest.importorskip("llama_cpp")
+    model, tok, _ = saved
+    d = save_model(model, tok, tmp_path / "bf16", dtype="bfloat16")
+    path = export_gguf(d, tmp_path / "m.gguf", "f16")
+    ref_model, _ = load_model(d)
+    ids = tok.encode(TEXT, bos=True)
+    llm = llama_cpp.Llama(model_path=str(path), n_ctx=128, logits_all=True, verbose=False)
+    llm.eval(ids)
+    ref = ref_model(torch.tensor([ids]))[0].detach().numpy()
+    assert np.abs(np.array(llm.scores[:len(ids)]) - ref).max() < 1e-2

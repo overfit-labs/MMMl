@@ -4,4 +4,5 @@ safetensors
 gguf>=0.10
 # необязательно: запуск GGUF из Python и тесты совместимости
 # llama-cpp-python
+# torchao            # 8-битный AdamW для обучения 1.5B на 16 ГБ
 # transformers

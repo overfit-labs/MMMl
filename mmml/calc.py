@@ -18,13 +18,14 @@ from .tokenizer import EOS, MathTokenizer
 
 
 class TorchBackend:
-    def __init__(self, model_dir: str):
-        from .checkpoint import load_model
-        self.model, self.tok = load_model(model_dir)
+    def __init__(self, model_dir: str, device: str = "auto"):
+        from .checkpoint import load_model, pick_device
+        self.device, dtype = pick_device(device)
+        self.model, self.tok = load_model(model_dir, device=self.device, dtype=dtype)
 
     def __call__(self, expr: str, temperature: float = 0.0, max_new_tokens: int = 300) -> str:
         import torch
-        ids = torch.tensor([self.tok.encode(expr, bos=True)])
+        ids = torch.tensor([self.tok.encode(expr, bos=True)], device=self.device)
         out = self.model.generate(ids, max_new_tokens, self.tok.eos_id, temperature=temperature)[0].tolist()
         if self.tok.eos_id in out:
             out = out[:out.index(self.tok.eos_id) + 1]
@@ -81,6 +82,7 @@ def main():
     ap.add_argument("--steps", action="store_true", help="размышление по шагу в строке")
     ap.add_argument("--check", action="store_true", help="сверить ответ с эталонным решателем")
     ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--device", default="auto", help="auto | cpu | cuda (для PyTorch)")
     # «-(x-3)» и «-2(a-4)» argparse принял бы за флаги — забираем их как выражение
     args, unknown = ap.parse_known_args()
     bad = [u for u in unknown if u.startswith("--")]
@@ -88,7 +90,7 @@ def main():
         ap.error(f"неизвестные аргументы: {' '.join(bad)}")
     args.expr = args.expr + unknown
 
-    backend = GGUFBackend(args.gguf) if args.gguf else TorchBackend(args.model)
+    backend = GGUFBackend(args.gguf) if args.gguf else TorchBackend(args.model, args.device)
 
     def solve(expr: str):
         try:

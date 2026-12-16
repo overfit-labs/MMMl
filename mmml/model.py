@@ -49,7 +49,10 @@ PRESETS: dict[str, dict] = {
     # обучается в контейнере на CPU
     "tiny": dict(dim=256, n_layers=6, n_heads=8, n_kv_heads=4, ffn_dim=768),
     "small": dict(dim=512, n_layers=8, n_heads=8, n_kv_heads=4, ffn_dim=1536),
-    # целевая модель (~2.01 млрд параметров), обучение на GPU
+    # ~1.51 млрд параметров: обучается на одной NVIDIA с 16 ГБ
+    # (bf16-веса + 8-битный AdamW + gradient checkpointing, см. scripts/train_1.5b_16gb.sh)
+    "1.5b": dict(dim=2048, n_layers=32, n_heads=16, n_kv_heads=8, ffn_dim=5632, max_seq_len=1024),
+    # целевая модель (~2.01 млрд параметров): GPU от 24 ГБ (bf16 + adamw8bit) или 40 ГБ (fp32 AdamW)
     "2b": dict(dim=2048, n_layers=40, n_heads=16, n_kv_heads=8, ffn_dim=6144, max_seq_len=1024),
 }
 

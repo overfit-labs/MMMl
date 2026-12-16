@@ -63,6 +63,13 @@ def load_config(model_dir: str | Path) -> tuple[ModelConfig, dict]:
     return ModelConfig(**raw["mmml"]["model"]), raw
 
 
+def pick_device(device: str = "auto") -> tuple[str, "torch.dtype | None"]:
+    """auto → cuda (в bf16), если есть видеокарта, иначе cpu (в fp32)."""
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    return device, (torch.bfloat16 if device.startswith("cuda") else None)
+
+
 def load_model(model_dir: str | Path, device: str | torch.device = "cpu",
                dtype: torch.dtype | None = None) -> tuple[MMMl, MathTokenizer]:
     model_dir = Path(model_dir)
