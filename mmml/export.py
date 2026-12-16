@@ -21,6 +21,33 @@ from safetensors import safe_open
 from .checkpoint import load_config
 from .tokenizer import SPECIAL_TOKENS, SPACE, MathTokenizer
 
+# Chat-шаблон для llama-cli / llama-server (/v1/chat/completions).
+# MMMl — калькулятор: каждый вопрос решается с чистого листа, поэтому в промпт идёт только
+# последнее сообщение пользователя, без ролей и служебного текста (в словаре нет букв, а
+# токенизатор llama.cpp падает на неизвестных символах).
+# BOS «⊢» стоит в шаблоне явно: llama.cpp (llama-cli/llama-server) срезает его и добавляет
+# BOS при токенизации, а llama-cpp-python, наоборот, берёт BOS только из шаблона.
+# Знак «=» и «?» в конце («2+2=», «2+2?») убираются, привычные знаки приводятся к словарю.
+CHAT_TEMPLATE = (
+    "{%- for message in messages -%}"
+    "{%- if loop.last and message['role'] == 'user' -%}"
+    "{{- bos_token -}}"
+    "{{- message['content'] | replace('=', '') | replace('?', '') | replace('×', '*') | replace('·', '*')"
+    " | replace('−', '-') | replace('÷', '/') | replace(':', '/') | trim -}}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+)
+
+# Калькулятор должен быть детерминированным: жадная генерация по умолчанию.
+# llama.cpp берёт эти значения, если пользователь не задал --temp/--top-k сам.
+SAMPLING_DEFAULTS = {
+    "general.sampling.temp": 0.0,
+    "general.sampling.top_k": 1,
+    "general.sampling.top_p": 1.0,
+    "general.sampling.min_p": 0.0,
+    "general.sampling.penalty_repeat": 1.0,
+}
+
 OUTTYPES = {
     "f32": ("F32", "ALL_F32"),
     "f16": ("F16", "MOSTLY_F16"),
@@ -109,6 +136,12 @@ def export_gguf(model_dir: str | Path, out_path: str | Path, outtype: str = "f16
     w.add_add_bos_token(True)
     w.add_add_eos_token(False)
     w.add_add_space_prefix(False)
+    w.add_chat_template(CHAT_TEMPLATE)
+    for key, value in SAMPLING_DEFAULTS.items():
+        if isinstance(value, int):
+            w.add_int32(key, value)
+        else:
+            w.add_float32(key, value)
 
     # по одному тензору: веса могут быть в bf16 (numpy его не знает) и занимать гигабайты
     st = safe_open(str(model_dir / "model.safetensors"), framework="pt")

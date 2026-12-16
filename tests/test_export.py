@@ -73,3 +73,39 @@ def test_bf16_checkpoint_exports(saved, tmp_path):
     llm.eval(ids)
     ref = ref_model(torch.tensor([ids]))[0].detach().numpy()
     assert np.abs(np.array(llm.scores[:len(ids)]) - ref).max() < 1e-2
+
+
+def test_chat_template_renders_only_last_question():
+    jinja2 = pytest.importorskip("jinja2")
+    from mmml.export import CHAT_TEMPLATE
+    t = jinja2.Environment().from_string(CHAT_TEMPLATE)
+    msgs = [{"role": "user", "content": "2+2"}, {"role": "assistant", "content": "⟨2+2=4;4⟩\n2+2=4"},
+            {"role": "user", "content": " 47 × 38 = "}]
+    assert t.render(messages=msgs, bos_token="⊢", add_generation_prompt=True) == "⊢47 * 38"
+    assert t.render(messages=msgs[:1], bos_token="⊢", add_generation_prompt=True) == "⊢2+2"
+
+
+def test_gguf_has_chat_template_and_greedy_defaults(saved, tmp_path):
+    gguf = pytest.importorskip("gguf")
+    _, _, d = saved
+    r = gguf.GGUFReader(str(export_gguf(d, tmp_path / "m.gguf", "f32")))
+    assert "tokenizer.chat_template" in r.fields
+    assert r.fields["general.sampling.top_k"].parts[-1][0] == 1
+    assert r.fields["general.sampling.temp"].parts[-1][0] == 0.0
+
+
+def test_chat_mode_with_trained_model(tmp_path):
+    """Режим чата (llama-cli, llama-server, create_chat_completion): только задача, без ChatML."""
+    llama_cpp = pytest.importorskip("llama_cpp")
+    from pathlib import Path
+    model_dir = Path(__file__).resolve().parents[1] / "models" / "mmml-tiny"
+    if not model_dir.exists():
+        pytest.skip("нет обученной модели")
+    llm = llama_cpp.Llama(model_path=str(export_gguf(model_dir, tmp_path / "m.gguf", "q8_0")),
+                          n_ctx=512, verbose=False)
+    msgs = []
+    for q, a in [("2+2", "2+2=4"), ("2 + 2 =", "2+2=4"), ("47 × 38", "47*38=1786"), ("-2(a-4)?", "-2(a-4)=-2a+8")]:
+        msgs.append({"role": "user", "content": q})
+        out = llm.create_chat_completion(messages=msgs, max_tokens=300)["choices"][0]["message"]["content"]
+        msgs.append({"role": "assistant", "content": out})
+        assert out.startswith("⟨") and out.endswith("\n" + a), (q, out)

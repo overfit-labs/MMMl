@@ -93,8 +93,9 @@ def main():
     backend = GGUFBackend(args.gguf) if args.gguf else TorchBackend(args.model, args.device)
 
     def solve(expr: str):
+        expr = expr.strip().rstrip("=?").strip()      # «2+2=» и «2+2?» тоже понимаем
         try:
-            out = backend(expr.strip(), args.temperature)
+            out = backend(expr, args.temperature)
         except ValueError as e:
             print(f"ошибка: {e}")
             return
